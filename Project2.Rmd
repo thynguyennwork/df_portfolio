@@ -1,0 +1,271 @@
+---
+title: "Uncovering Real Estate Value in Ames: A Data Wrangling Tutorial"
+author: "Thy Nguyen"
+date: "October 19, 2026"
+output:
+  html_document:
+    code_folding: hide
+    theme: flatly
+    toc: true
+    toc_float: true
+    code_download: true
+  pdf_document:
+    toc: true
+---
+
+## 1. Introduction
+
+Data Wrangling is the process of cleaning and organizing data so we can use it to answer questions. In real estate, a dataset might contain thousands of houses with different prices, sizes, locations, and ages. Looking at each house separately would make it hard to see patterns, so we need to turn those records into useful summaries.
+
+For this tutorial, I chose the `ames_raw` dataset from the `AmesHousing` package because I'm interested in learning more about real estate and housing analysis. The dataset contains information on 2,930 property sales in Ames, Iowa, including sale prices and property characteristics. The dataset was originally described by De Cock (2011).
+
+**Our Guiding Questions:**
+
+1. Among the 10 neighborhoods with the most normal home sales, which ones have the highest typical sale prices?
+2. How do home age, lot size, and lot frontage compare across those neighborhoods?
+3. Do newer homes in this dataset generally have higher sale prices than older homes?
+
+To answer these questions, we will first select and clean the data, then deal with missing lot frontage values, create a home-age variable, and finally make summary tables to answer these questions.
+
+## 2. Loading Packages and Inspecting Data
+
+We will use `tidyverse` for data wrangling and `AmesHousing` to access the dataset. The `message=FALSE` and `warning=FALSE` settings hide package startup text so the knitted document is easier to read. They apply only to this code chunk.
+
+```{r packages, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(AmesHousing)
+```
+
+Before changing anything, we will check the size of the original dataset and look at a few values.
+
+```{r inspect-data}
+#Check how many rows and columns are in the raw data
+dim(ames_raw)
+
+#We can also check the dataset using summary, here I commented out the code to save space
+#summary(ames_raw) 
+
+#Look at a few sale prices and lot frontage values
+head(ames_raw |> select(Neighborhood, `SalePrice`, `Lot Frontage`, `Lot Area`))
+```
+
+The raw data contains 2,930 rows and 82 columns. Each row describes one property. We could also notice that some values for `Lot Frontage` are missing (`NA`) by using `summary()`.
+
+## 3. Selecting and Filtering the Data
+
+The original dataset has many columns that are not needed for this tutorial. We will use `rename()` to make the column names easier to type and `select()` to keep only the ones related to price, neighborhood, age, and lot measurements. Then we will use `filter()` to focus on homes labeled as **Normal** sales.
+
+```{r select-filter}
+#Rename the columns used in this project
+ames_data <- ames_raw |>
+  rename(
+    Lot_Frontage = 'Lot Frontage',
+    Lot_Area = 'Lot Area',
+    Year_Built = 'Year Built',
+    Year_Sold = 'Yr Sold',
+    Sale_Condition = 'Sale Condition',
+    Sale_Price = 'SalePrice') |>
+  
+  #Keep only the variables related to the guiding questions
+  select(Neighborhood, Lot_Frontage, Lot_Area, Year_Built,
+         Year_Sold, Sale_Condition, Sale_Price) |>
+  
+  #Focus on ordinary home sales (Normal) rather than special sale conditions
+  filter(Sale_Condition == "Normal") 
+
+#Check the number of remaining homes
+nrow(ames_data)
+
+#Display only the first six rows instead of printing the full dataset
+head(ames_data)
+```
+
+This leaves `r nrow(ames_data)` normal sales. The other properties are not necessarily wrong; we excluded them because we want to compare sales that happened under more similar conditions.
+
+## 4. Handling Missing Lot Frontage Values
+
+Missing values are recorded as `NA` in R. Lot frontage (`Lot_Frontage`) refers to the length of the lot facing a street, and not every property has a recorded measurement. Before filling in missing values, we need to know how much information is missing and whether a related variable (`Lot_Area`) could help.
+
+```{r check-missing}
+#Count missing values in the normal-sale data
+missing_frontage <- sum(is.na(ames_data$Lot_Frontage))
+
+#Show how many lot frontage measurements are missing
+missing_frontage
+
+#Calculate the correlation between lot area and frontage
+#Only pairs where both measurements are available are used
+correlation_value <- cor(ames_data$Lot_Area, ames_data$Lot_Frontage, use = "complete.obs")
+correlation_value
+```
+
+The correlation is `r round(correlation_value, 2)`, indicating a positive but imperfect linear relationship between lot area and lot frontage. A larger lot does not necessarily have proportionally more street frontage because property shapes vary. The correlation alone is **not enough** to justify a reliable regression-based replacement for unknown frontage values.
+
+For this tutorial, we will use **Mean Imputation** to replace missing lot frontage values with the average of the available measurements. This allows us to keep homes with missing frontage information rather than removing them.
+
+However, these values are estimates, not the actual measurements of the properties. Mean imputation can also reduce the variation in the data. We will keep this limitation in mind when comparing typical lot frontage across neighborhoods. The imputed values will not affect the sale price rankings, since those rankings are based on median sale prices.
+
+```{r mean-imputation}
+#Keep the original data so we can compare before and after imputation
+ames_data_MI <- ames_data
+
+#Find the average frontage using only non-missing values
+mean_frontage <- mean(ames_data_MI$Lot_Frontage, na.rm = TRUE)
+
+#Replace missing frontage values with the average
+ames_data_MI <- ames_data_MI |>
+  mutate(Lot_Frontage = ifelse(is.na(Lot_Frontage),
+                              mean_frontage, Lot_Frontage))
+
+#Compare the original and imputed values
+summary(ames_data$Lot_Frontage)
+summary(ames_data_MI$Lot_Frontage)
+
+#Check that there are no missing frontage values left
+sum(is.na(ames_data_MI$Lot_Frontage))
+```
+
+```{r save-imputed-copy}
+#Use the imputed version for the remaining steps
+ames_data <- ames_data_MI
+```
+
+## 5. Creating a Home-Age Variable
+
+The dataset gives us the year each home was built and the year it was sold, but it does not directly give us the home's age at sale. We can calculate that with `mutate()` by subtracting the two years.
+
+We will also check for missing or unreasonable values before comparing neighborhoods.
+
+```{r home-age}
+#Keep homes with the information needed for the final comparisons
+ames_data <- ames_data |>
+  filter(!is.na(Neighborhood), 
+         !is.na(Sale_Price),
+         !is.na(Lot_Area), 
+         !is.na(Year_Built),
+         !is.na(Year_Sold), 
+         Sale_Price > 0,
+         Lot_Area > 0, 
+         Year_Built <= Year_Sold) |>
+  
+  #Calculate how old each home was when it sold
+  mutate(Home_Age = Year_Sold - Year_Built)
+
+#Check the new column
+head(ames_data |> select(Neighborhood, Year_Built, Year_Sold, Home_Age, Lot_Area, Sale_Price))
+```
+
+For example, a house built in 1960 and sold in 2010 would have a `Home_Age` of 50 years. This is more useful for our question than simply listing the construction year.
+
+## 6. Finding the 10 Most Active Neighborhoods
+
+Our first question asks about the neighborhoods with the most normal sales. Here, **most active** means the neighborhoods with the largest number of sales in this dataset; it does not necessarily mean they are the most popular with buyers.
+
+We will use `count()`, which is a shorter way to count the observations in each neighborhood, and `slice_head()` to keep the first 10 after sorting.
+
+```{r neighborhood-counts}
+#Count how many normal sales belong to each neighborhood
+neighborhood_counts <- ames_data |>
+  count(Neighborhood, name = "Homes_Sold") |>
+  arrange(desc(Homes_Sold))
+
+#Keep the ten neighborhoods with the most sales
+top_10 <- neighborhood_counts |>
+  slice_head(n = 10)
+
+#Show the ten neighborhoods and their sale counts
+top_10
+```
+
+Now we have a clear group of neighborhoods to compare. Using sale counts also avoids judging a neighborhood's typical price using only one or two transactions.
+
+## 7. Comparing Neighborhood Prices and Property Characteristics
+
+To answer the first two questions, we will keep homes from these 10 neighborhoods and then use `group_by()` and `summarize()` to calculate the typical sale price, home age, lot area, and frontage for each one.
+
+We use the **median** because a few unusually expensive homes can pull up the mean. The median is the middle value, so it is useful for describing a typical property.
+
+```{r neighborhood-summary}
+#Keep homes from the ten neighborhoods with the most sales
+active_homes <- ames_data |>
+  filter(Neighborhood %in% top_10$Neighborhood)
+
+#Create one summary row for each neighborhood
+neighborhood_summary <- active_homes |>
+  group_by(Neighborhood) |>
+  summarize(
+    Homes_Sold = n(),
+    Med_Price = round(median(Sale_Price, na.rm = TRUE), 0),
+    Med_Age = round(median(Home_Age, na.rm = TRUE), 0),
+    Med_Lot_Area = round(median(Lot_Area, na.rm = TRUE), 0),
+    Med_Frontage = round(median(Lot_Frontage, na.rm = TRUE), 0)) |>
+  #Put the most expensive neighborhoods first
+  arrange(desc(Med_Price))
+
+#Final table 1: prices and typical property characteristics
+neighborhood_summary
+```
+
+**How to read this table:** Each row is now a neighborhood rather than a single house. `Med_Price` is in dollars, `Med_Age` is in years, `Med_Lot_Area` is in square feet, and `Med_Frontage` is in feet. The neighborhoods are sorted from the highest median sale price to the lowest among these 10 neighborhoods.
+
+Among the 10 most active neighborhoods, **Somerst** had the highest median sale price, at about **$222,250**. Its typical home was around **4 years old** at the time of sale, with a median lot area of **7,500 square feet**.
+
+One interesting result is that Somerst has the highest median sale price ($222,250), even though its median lot area (7,500 square feet) is smaller than that of CollgCr (9,594 square feet). This suggests that lot size alone does not explain differences in home prices. Other factors, such as the age, location, and condition of a property, could also matter.
+
+OldTown provides another interesting comparison. Its median home age is 88 years, and its median sale price is $122,125, much lower than Somerst. This is consistent with the overall pattern that newer homes tend to have higher sale prices in this dataset, although it does not prove that home age causes the difference.
+
+## 8. Do Newer Homes Tend to Sell for More?
+
+Next, we want to answer our third question. We will use `ifelse()` to put homes into three simple age groups: under 20 years old, 20-49 years old, and 50 years or older. These are categories chosen for comparison, not official real-estate classifications.
+
+```{r age-groups}
+#Create categories based on the home's age at the time of sale
+ames_data <- ames_data |>
+  mutate(Age_Group = ifelse(Home_Age < 20, "Under 20 years",
+                           ifelse(Home_Age < 50, "20-49 years",
+                                  "50+ years")))
+
+#Compare sale prices and lot sizes across age groups
+age_summary <- ames_data |>
+  group_by(Age_Group) |>
+  summarize(
+    Homes_Sold = n(),
+    Median_Price = round(median(Sale_Price, na.rm = TRUE), 0),
+    Median_Lot_Area = round(median(Lot_Area, na.rm = TRUE), 0)
+  ) |>
+  arrange(desc(Median_Price))
+
+#Final table 2: age categories, prices, and lot sizes
+age_summary
+```
+
+**How to read this table:** Each row represents an age group, not an individual home. The group at the top has the highest median sale price.
+
+In this dataset, Group **Under 20 years** had the highest median sale price, at about **$213,000**. The pattern here also shows that the newer the home, the higher price it was being sold. This helps us describe how prices differ among age groups, but it does not mean age is the only explanation. Neighborhood, property size, and condition could also affect the prices.
+
+## 9. Summary
+
+**1. Among the 10 neighborhoods with the most normal home sales, which ones have the highest typical sale prices?**
+
+Somerst had the highest median sale price at $222,250, followed by CollgCr ($198,700) and NWAmes ($185,000). In comparison, OldTown had the lowest median sale price among the ten neighborhoods at $122,125.
+
+**2. How do home age, lot size, and lot frontage compare across those neighborhoods?**
+
+The higher-priced neighborhoods generally had newer homes, but not necessarily larger lots. For example, Somerst had a median home age of only 4 years and a median lot area of 7,500 square feet, while OldTown had a median home age of 88 years and a larger median lot area of 8,094 square feet. This suggests that lot size alone does not explain differences in sale prices. Lot frontage was also compared, although its values should be interpreted carefully because missing measurements were replaced using mean imputation.
+
+**3. Do newer homes in this dataset generally have higher sale prices than older homes?**
+
+Yes. Homes under 20 years old had the highest median sale price at $213,000, followed by homes aged 20–49 years ($148,000) and homes aged 50 years or older ($129,000). This shows a clear pattern of higher sale prices among newer homes in the dataset, although it does not prove that home age directly causes higher prices.
+
+## 10. Conclusion
+
+At the beginning, the Ames Housing dataset contained thousands of individual property records. After selecting relevant variables, filtering for normal sales, checking missing data, creating a home-age variable, and summarizing the observations, we were able to answer our guiding questions with two smaller tables.
+
+The neighborhood table identifies which of the 10 most active neighborhoods had the highest median prices and lets us compare their typical home age and lot measurements. The age-group table shows how median sale prices differ between newer and older homes.
+
+The biggest thing I learned is that data wrangling is not just about cleaning a dataset. Every step should help answer a question. For someone interested in real estate, turning individual home sales into neighborhood summaries makes the information much easier to compare and understand.
+
+There are also limitations. The data describes homes sold in Ames during the period covered by the dataset, not today's market. Mean-imputed frontage values are only estimates, and these descriptive summaries cannot tell us whether a particular feature *caused* a home to sell for more.
+
+## Data Source
+[AmesHousing Package on CRAN](https://cran.r-project.org/web/packages/AmesHousing/index.html)
